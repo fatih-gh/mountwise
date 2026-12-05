@@ -1,0 +1,21 @@
+PackageIdentifier: fatih-gh.Mountwise
+PackageVersion: {VERSION}
+PackageLocale: en-US
+Publisher: fatih-gh
+PublisherUrl: https://github.com/fatih-gh
+PackageName: Mountwise
+PackageUrl: https://github.com/fatih-gh/mountwise
+License: GPL-3.0-only
+LicenseUrl: https://github.com/fatih-gh/mountwise/blob/main/LICENSE
+ShortDescription: Mounts a cloud drive as a drive letter with rclone and never stops it while files are still uploading.
+Description: Mountwise is a Windows tray app that mounts Google Drive, OneDrive, Dropbox and other clouds as a drive letter using rclone. It is designed for keeping Cryptomator vaults in the cloud, waits for uploads before stopping, locks vaults safely and includes a photo and folder backup.
+Tags:
+  - rclone
+  - cryptomator
+  - cloud-drive
+  - google-drive
+  - onedrive
+  - backup
+ReleaseNotesUrl: https://github.com/fatih-gh/mountwise/releases/tag/v{VERSION}
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

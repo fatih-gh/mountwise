@@ -1,0 +1,758 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Publish a release with this version tag (e.g. v1.0.0). Leave empty to only build and test.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Version
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $cargo = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $tags = gh api "repos/$env:GITHUB_REPOSITORY/releases" --paginate --jq '.[] | select(.draft | not) | .tag_name'
+          if ($LASTEXITCODE -ne 0) { throw 'The releases could not be listed' }
+          $latest = $tags | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | ForEach-Object { [version]$_.TrimStart('v') } | Sort-Object -Descending | Select-Object -First 1
+          $ver = [version]$cargo
+          if ($latest -and $latest -ge $ver) { $ver = [version]::new($latest.Major, $latest.Minor, $latest.Build + 1) }
+          $new = $ver.ToString(3)
+          if ($new -ne $cargo) {
+            $toml = Get-Content -Raw Cargo.toml
+            [regex]::new('(?m)^version = "[^"]+"').Replace($toml, "version = `"$new`"", 1) | Set-Content -NoNewline Cargo.toml
+            $lock = Get-Content -Raw Cargo.lock
+            [regex]::new('(name = "mountwise"\r?\nversion = )"[^"]+"').Replace($lock, "`${1}`"$new`"", 1) | Set-Content -NoNewline Cargo.lock
+          }
+          Write-Output "Building version $new (latest release: $(if ($latest) { "v$latest" } else { 'none' }))"
+
+      - name: Toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+
+      - name: Unit tests
+        run: cargo test --locked
+
+      - name: Lint
+        run: cargo clippy --locked --release -- -D warnings
+
+      - name: Build
+        run: cargo build --locked --release
+
+      - name: Build the portable package (with rclone and the WinFsp installer)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = ((Invoke-RestMethod https://downloads.rclone.org/version.txt).Trim() -split ' ')[-1]
+          $zip = "rclone-$ver-windows-amd64.zip"
+          Invoke-WebRequest "https://downloads.rclone.org/$ver/$zip" -OutFile $zip
+          Invoke-WebRequest "https://downloads.rclone.org/$ver/SHA256SUMS" -OutFile SHA256SUMS
+          $expected = ((Select-String -Path SHA256SUMS -Pattern " $([regex]::Escape($zip))$").Line -split '\s+')[0]
+          $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if (-not $expected -or $actual -ne $expected) { throw "rclone checksum mismatch: $actual vs $expected" }
+          Write-Output "rclone $ver, SHA-256 $actual (verified)"
+          Expand-Archive $zip rclone-zip
+
+          $pkg = 'dist\Mountwise'
+          New-Item -ItemType Directory -Force $pkg, "$pkg\licenses", "$pkg\rclone" | Out-Null
+          Copy-Item target\release\Mountwise.exe $pkg
+          Copy-Item rclone-zip\*\rclone.exe $pkg
+          Copy-Item packaging\README.txt $pkg
+          Invoke-WebRequest "https://raw.githubusercontent.com/rclone/rclone/$ver/COPYING" -OutFile "$pkg\licenses\rclone-COPYING.txt"
+          Copy-Item rclone-zip\*\README.txt "$pkg\licenses\rclone-README.txt"
+          "rclone $ver" | Set-Content "$pkg\licenses\rclone-version.txt"
+          Copy-Item LICENSE "$pkg\licenses\Mountwise-LICENSE.txt"
+          python tools\third_party_licenses.py "$pkg\licenses\rust-libraries.txt" --target x86_64-pc-windows-msvc
+
+          $rel = Invoke-RestMethod https://api.github.com/repos/winfsp/winfsp/releases/latest -Headers @{ Authorization = "Bearer $env:GH_TOKEN" }
+          $asset = $rel.assets | Where-Object { $_.name -match '^winfsp-[\d.]+\.msi$' } | Select-Object -First 1
+          if (-not $asset) { throw "No WinFsp .msi in release $($rel.tag_name)" }
+          New-Item -ItemType Directory -Force "$pkg\setup" | Out-Null
+          $msi = Join-Path "$pkg\setup" $asset.name
+          Invoke-WebRequest $asset.browser_download_url -OutFile $msi
+          $sig = Get-AuthenticodeSignature $msi
+          Write-Output "WinFsp $($rel.tag_name): $($asset.name), signature $($sig.Status), signer $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw "WinFsp installer signature is $($sig.Status)" }
+          Invoke-WebRequest "https://raw.githubusercontent.com/winfsp/winfsp/$($rel.tag_name)/License.txt" -OutFile "$pkg\licenses\winfsp-License.txt"
+          "WinFsp $($rel.tag_name), unmodified installer from https://github.com/winfsp/winfsp/releases/tag/$($rel.tag_name)`nSource code: https://github.com/winfsp/winfsp/tree/$($rel.tag_name)" |
+            Set-Content "$pkg\licenses\winfsp-source.txt"
+          Get-ChildItem -Recurse dist | Select-Object FullName, Length | Format-Table -AutoSize
+
+      - name: Build the setup (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          if (-not (Test-Path $iscc)) { throw 'Inno Setup is not available' }
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $msi = (Get-ChildItem dist\Mountwise\setup -Filter 'winfsp-*.msi' | Select-Object -First 1).Name
+          & $iscc "/DAppVersion=$ver" "/DWinFspMsi=$msi" packaging\Mountwise.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with $LASTEXITCODE" }
+          Get-Item dist\Mountwise-Setup.exe | Select-Object FullName, Length | Format-Table -AutoSize
+
+      - name: Build for Windows on ARM (releases)
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        shell: pwsh
+        run: |
+          rustup target add aarch64-pc-windows-msvc
+          cargo build --locked --release --target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'The ARM64 build failed' }
+          $exe = 'target\aarch64-pc-windows-msvc\release\Mountwise.exe'
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3C) + 4)
+          if ($machine -ne 0xAA64) { throw ("Mountwise.exe is not an ARM64 program (machine 0x{0:X})" -f $machine) }
+          $ver = ((Get-Content dist\Mountwise\licenses\rclone-version.txt).Trim() -split ' ')[-1]
+          $zip = "rclone-$ver-windows-arm64.zip"
+          Invoke-WebRequest "https://downloads.rclone.org/$ver/$zip" -OutFile $zip
+          Invoke-WebRequest "https://downloads.rclone.org/$ver/SHA256SUMS" -OutFile SHA256SUMS-arm64
+          $expected = ((Select-String -Path SHA256SUMS-arm64 -Pattern " $([regex]::Escape($zip))$").Line -split '\s+')[0]
+          $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if (-not $expected -or $actual -ne $expected) { throw "rclone ARM64 checksum mismatch: $actual vs $expected" }
+          Write-Output "rclone $ver for ARM64, SHA-256 $actual (verified)"
+          Expand-Archive $zip rclone-arm64
+          $pkg = 'dist\Mountwise-arm64'
+          Copy-Item -Recurse dist\Mountwise $pkg
+          Copy-Item -Force $exe $pkg
+          Copy-Item -Force rclone-arm64\*\rclone.exe $pkg
+          $bytes = [IO.File]::ReadAllBytes("$pkg\rclone.exe")
+          $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3C) + 4)
+          if ($machine -ne 0xAA64) { throw ("rclone.exe is not an ARM64 program (machine 0x{0:X})" -f $machine) }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          $appVer = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $msi = (Get-ChildItem dist\Mountwise\setup -Filter 'winfsp-*.msi' | Select-Object -First 1).Name
+          & $iscc "/DAppVersion=$appVer" "/DWinFspMsi=$msi" "/DArch=arm64" packaging\Mountwise.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with $LASTEXITCODE" }
+          Get-Item dist\Mountwise-Setup-arm64.exe, "$pkg\Mountwise.exe", "$pkg\rclone.exe" | Select-Object FullName, Length | Format-Table -AutoSize
+
+      - name: Smoke test (start the app, take screenshots, check nothing is written outside)
+        shell: pwsh
+        run: |
+          . .github\workflows\helpers.ps1
+          $dir = Join-Path $env:RUNNER_TEMP 'smoke\Mountwise'
+          New-Item -ItemType Directory -Force (Split-Path $dir) | Out-Null
+          Copy-Item -Recurse dist\Mountwise (Split-Path $dir) -Force
+          $outsideBefore = Get-OutsideState
+          $p = Start-Process (Join-Path $dir 'Mountwise.exe') -PassThru
+          $main = Wait-MainWindow $p
+          Start-Sleep -Seconds 4
+          Save-Shot 'first-run'
+          if (Test-Dialog) { throw 'A dialog appeared instead of the setup wizard' }
+          $log = Get-Content -Raw (Join-Path $dir 'data\Mountwise.log')
+          if ($log -notmatch 'Showing the setup wizard') { throw "The setup wizard didn't open on the first run:`n$log" }
+          Invoke-UiButton $main 'Skip for now'
+          Start-Sleep -Seconds 2
+          $cfg = Get-Content -Raw (Join-Path $dir 'config.json') | ConvertFrom-Json
+          if ($cfg.RcloneConfig -ne 'rclone\rclone.conf' -or $cfg.CacheDir -ne 'data\cache') { throw "First run didn't write portable settings: $($cfg | ConvertTo-Json)" }
+          Save-Shot 'window'
+          Invoke-UiButton $main 'Settings'
+          Start-Sleep -Seconds 3
+          Save-Shot 'settings'
+          Invoke-UiButton $main 'Vaults'
+          Start-Sleep -Seconds 2
+          Save-Shot 'vaults'
+          Invoke-UiButton $main 'Health'
+          Start-Sleep -Seconds 2
+          Save-Shot 'health'
+          Start-Process (Join-Path $dir 'Mountwise.exe') -ArgumentList '--tray-panel' -Wait
+          Start-Sleep -Seconds 3
+          Save-Shot 'tray-panel'
+          if (-not (Test-Flyout)) { throw 'The tray pop-up did not open' }
+          [System.Windows.Forms.SendKeys]::SendWait('^%m')
+          Wait-Until { -not (Test-Flyout) } 10 'Ctrl+Alt+M to close the tray pop-up'
+          Start-Sleep -Seconds 1
+          [System.Windows.Forms.SendKeys]::SendWait('^%m')
+          Wait-Until { Test-Flyout } 10 'Ctrl+Alt+M to open the tray pop-up'
+          Write-Output 'Ctrl+Alt+M opens and closes the tray pop-up'
+          Start-Sleep -Seconds 1
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          Wait-Until { -not (Test-Flyout) } 10 'Esc to close the tray pop-up'
+          Write-Output 'Esc closes the tray pop-up'
+          Invoke-UiButton $main 'Home'
+          Focus-Window $main
+          [System.Windows.Forms.SendKeys]::SendWait('{TAB}')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{TAB}')
+          Start-Sleep -Milliseconds 300
+          Save-Shot 'keyboard-focus'
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          Wait-Until { Test-UiElement $main 'Preview' } 10 'Tab, Tab, Enter to open the Backup page'
+          Write-Output 'The sidebar works with the keyboard'
+
+          $applog = Join-Path $dir 'data\Mountwise.log'
+          $cfgFile = Join-Path $dir 'config.json'
+          $conf = Join-Path $dir 'rclone\rclone.conf'
+          "[moved]`ntype = local`n" | Set-Content $conf
+          $moveFile = Join-Path $env:RUNNER_TEMP 'moved settings.mwsettings'
+          Invoke-UiButton $main 'Settings'
+          Start-Sleep -Seconds 2
+          Show-UiElement $main "Save to a file$([char]0x2026)"
+          Invoke-UiButton $main "Save to a file$([char]0x2026)"
+          Set-UiText $main 'Password' 'moving day 2026'
+          Set-UiText $main 'Password again' 'moving day 2026'
+          Invoke-UiButton $main 'Save settings'
+          Use-FileDialog 'Save settings to a file' $moveFile
+          Wait-Until { (Get-Content -Raw $applog) -match 'Settings saved to' } 60 'the settings file to be saved'
+          Wait-Until { Test-Dialog } 15 'the saved message'
+          Answer-Dialog 1
+          $bytes = [IO.File]::ReadAllBytes($moveFile)
+          if ([Text.Encoding]::ASCII.GetString($bytes, 0, 7) -ne 'MWSETv1') { throw 'The settings file has the wrong format' }
+          if ([Text.Encoding]::ASCII.GetString($bytes).Contains('[moved]')) { throw 'The settings file is not encrypted' }
+          Write-Output 'The settings were saved to a password-protected file'
+
+          $cfg = Get-Content -Raw $cfgFile | ConvertFrom-Json
+          $volume = $cfg.VolumeName
+          $cfg | Add-Member -Force VolumeName 'Changed on this PC'
+          $cfg | ConvertTo-Json | Set-Content $cfgFile
+          "[other]`ntype = local`n" | Set-Content $conf
+          Show-UiElement $main "Open a file$([char]0x2026)"
+          Invoke-UiButton $main "Open a file$([char]0x2026)"
+          Use-FileDialog 'Open a settings file' $moveFile
+          Set-UiText $main 'Password' 'not the password'
+          Invoke-UiButton $main 'Open settings'
+          Wait-Until { Test-UiElement $main 'The password is wrong, or the file is damaged.' } 60 'the wrong password to be refused'
+          Set-UiText $main 'Password' 'moving day 2026'
+          Invoke-UiButton $main 'Open settings'
+          Wait-Until { Test-Dialog } 60 'the question to use the settings'
+          Save-Shot 'move-settings'
+          Answer-Dialog 6
+          Wait-Until { (Get-Content -Raw $applog) -match 'Settings loaded from' } 30 'the settings to be used'
+          Wait-Until { Test-Dialog } 15 'the loaded message'
+          Answer-Dialog 1
+          $cfg = Get-Content -Raw $cfgFile | ConvertFrom-Json
+          if ($cfg.VolumeName -ne $volume) { throw "The saved settings were not used: $($cfg.VolumeName)" }
+          if ((Get-Content -Raw $conf) -notmatch '\[moved\]') { throw 'The rclone setup from the file was not used' }
+          $kept = Get-ChildItem (Join-Path $dir 'data') -Directory -Filter 'before-import*' | Select-Object -First 1
+          if (-not $kept -or (Get-Content -Raw (Join-Path $kept.FullName 'config.json')) -notmatch 'Changed on this PC') { throw 'The settings that were there were not kept' }
+          if ((Get-Content -Raw (Join-Path $kept.FullName 'rclone.conf')) -notmatch '\[other\]') { throw 'The rclone setup that was there was not kept' }
+          Write-Output 'The settings file opened with its password only, and the settings that were there were kept'
+          if ($p.HasExited) { throw "The app exited early with code $($p.ExitCode)" }
+          $second = Start-Process (Join-Path $dir 'Mountwise.exe') -PassThru
+          if (-not $second.WaitForExit(10000)) { throw 'The second copy did not exit' }
+          Stop-Process -Id $p.Id -Force
+          Assert-NothingOutside $outsideBefore
+          Assert-NoCrash $dir
+
+      - name: End-to-end test (mount, upload, stop safely)
+        shell: pwsh
+        run: |
+          . .github\workflows\helpers.ps1
+          $msi = Get-ChildItem dist\Mountwise\setup\winfsp-*.msi | Select-Object -First 1
+          $inst = Start-Process msiexec.exe -ArgumentList '/i', "`"$($msi.FullName)`"", '/qn', '/norestart' -Wait -PassThru
+          if ($inst.ExitCode -notin 0, 3010) { throw "WinFsp installer failed with $($inst.ExitCode)" }
+          Write-Output "Installed $($msi.Name)"
+          $dir = Join-Path $env:RUNNER_TEMP 'e2e\Mountwise'
+          New-Item -ItemType Directory -Force (Split-Path $dir) | Out-Null
+          Copy-Item -Recurse dist\Mountwise (Split-Path $dir) -Force
+          $remote = 'C:\e2e-remote'
+          New-Item -ItemType Directory -Force $remote | Out-Null
+          "[e2e]`ntype = local`n" | Set-Content (Join-Path $dir 'rclone\rclone.conf')
+          @{ Remote = 'e2e:C:/e2e-remote'; DriveLetter = 'R:'; WriteBack = '2s'; AutoMountOnStart = $true; BandwidthLimit = '2M:off';
+             WarmUpOnMount = $false; CheckRcloneUpdates = $false; RcloneConfig = 'rclone\rclone.conf';
+             CacheDir = 'data\cache'; LogFile = 'data\rclone.log'; TempDir = 'data\temp'; JumpList = $true; ModernNotifications = $true } |
+            ConvertTo-Json | Set-Content (Join-Path $dir 'config.json')
+          $outsideBefore = Get-OutsideState
+
+          $p = Start-Process (Join-Path $dir 'Mountwise.exe') -PassThru
+          $main = Wait-MainWindow $p
+          Wait-Until { Test-Path 'R:\' } 90 'the drive to appear'
+          Write-Output 'Drive R: is mounted'
+
+          New-Item -ItemType Directory -Force 'R:\photos' | Out-Null
+          $rng = [System.Random]::new(42)
+          $hashes = @{}
+          foreach ($i in 1..25) {
+            $bytes = New-Object byte[] (512KB + $i * 1000)
+            $rng.NextBytes($bytes)
+            [IO.File]::WriteAllBytes("R:\photos\photo$i.jpg", $bytes)
+            $hashes["photo$i.jpg"] = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($bytes))
+          }
+          Save-Shot 'uploading'
+          Start-Process (Join-Path $dir 'Mountwise.exe') -ArgumentList '--tray-panel' -Wait
+          Start-Sleep -Seconds 2
+          Save-Shot 'tray-panel-uploading'
+          Start-Process (Join-Path $dir 'Mountwise.exe') -ArgumentList '--tray-panel' -Wait
+          Start-Process (Join-Path $dir 'Mountwise.exe') -ArgumentList '--uploads' -Wait
+          Start-Sleep -Seconds 3
+          Save-Shot 'uploads-page'
+          Start-Process (Join-Path $dir 'Mountwise.exe') -ArgumentList '--health' -Wait
+          Start-Sleep -Seconds 2
+          Save-Shot 'health-running'
+          Invoke-UiButton $main 'Home'
+          Wait-Until { (Get-ChildItem "$remote\photos" -Filter '*.jpg' -File -ErrorAction SilentlyContinue).Count -eq 25 } 120 'all files to upload'
+          Start-Sleep -Seconds 5
+          foreach ($name in $hashes.Keys) {
+            $h = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes("$remote\photos\$name")))
+            if ($h -ne $hashes[$name]) { throw "$name arrived damaged" }
+          }
+          Write-Output 'All 25 files arrived intact'
+          $jl = @(Get-ChildItem "$env:APPDATA\Microsoft\Windows\Recent\CustomDestinations" -Filter '*.customDestinations-ms' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -gt $p.StartTime })
+          if ($jl.Count -eq 0) { throw "The taskbar jump list was not written:`n$(Get-Content -Raw (Join-Path $dir 'data\Mountwise.log'))" }
+          Write-Output 'Taskbar jump list is set'
+
+          Start-Process (Join-Path $dir 'Mountwise.exe') -ArgumentList '--uploads' -Wait
+          Start-Sleep -Seconds 2
+          Invoke-UiButton $main 'Paused'
+          Start-Sleep -Seconds 3
+          $held = New-Object byte[] (300KB)
+          $rng.NextBytes($held)
+          $heldHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($held))
+          [IO.File]::WriteAllBytes('R:\held.bin', $held)
+          Wait-Until { @((Invoke-Rc $dir 'vfs/queue').queue | Where-Object { $_.name -like '*held.bin' -and -not $_.uploading -and $_.expiry -gt 1000000 }).Count -eq 1 } 30 'rclone to hold the upload while paused'
+          Start-Sleep -Seconds 10
+          if (Test-Path "$remote\held.bin") { throw 'A file uploaded while uploads were paused' }
+          $q = @((Invoke-Rc $dir 'vfs/queue').queue | Where-Object { $_.name -like '*held.bin' })
+          if ($q.Count -ne 1 -or $q[0].uploading) { throw "The paused upload started anyway: $($q | ConvertTo-Json)" }
+          Save-Shot 'paused'
+          Invoke-UiButton $main 'Setting'
+          Wait-Until { Test-Path "$remote\held.bin" } 60 'the held file to upload after resuming'
+          Wait-Until { (Get-Item "$remote\held.bin").Length -eq 300KB } 30 'held.bin to finish'
+          $h = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes("$remote\held.bin")))
+          if ($h -ne $heldHash) { throw 'held.bin arrived damaged' }
+          Write-Output 'Paused really held the upload back, and resuming uploaded it intact'
+          Invoke-UiButton $main 'Home'
+
+          $remote2 = 'C:\e2e-remote2'
+          New-Item -ItemType Directory -Force $remote2 | Out-Null
+          $p2dir = Join-Path $dir 'data\profiles\cloud2'
+          New-Item -ItemType Directory -Force $p2dir | Out-Null
+          @{ Remote = 'e2e:C:/e2e-remote2'; DriveLetter = 'S:'; VolumeName = 'Second cloud'; WriteBack = '2s'; AutoMountOnStart = $true;
+             RcPort = 5573; WarmUpOnMount = $false; CheckRcloneUpdates = $false; RcloneConfig = 'rclone\rclone.conf';
+             CacheDir = 'data\profiles\cloud2\cache'; LogFile = 'data\profiles\cloud2\rclone.log'; TempDir = 'data\profiles\cloud2\temp' } |
+            ConvertTo-Json | Set-Content (Join-Path $p2dir 'config.json')
+          $p2 = Start-Process (Join-Path $dir 'Mountwise.exe') -ArgumentList '--profile', 'cloud2' -PassThru
+          Wait-Until { Test-Path 'S:\' } 90 'the second cloud to appear at S:'
+          if (-not (Test-Path 'R:\photos\photo1.jpg')) { throw 'The first drive went away when the second cloud started' }
+          [IO.File]::WriteAllBytes('S:\second.bin', [byte[]](1..200))
+          Wait-Until { Test-Path "$remote2\second.bin" } 60 'the second cloud to upload'
+          Start-Sleep -Seconds 2
+          Save-Shot 'two-clouds'
+          if (-not (Test-Path (Join-Path $p2dir 'Mountwise.log'))) { throw 'The second cloud did not log into its own folder' }
+          if ((Get-Content -Raw (Join-Path $p2dir 'Mountwise.log')) -notmatch 'Tray icon shows the drive letter S') { throw 'The second cloud''s tray icon has no drive letter' }
+          Write-Output 'Two clouds run at the same time (R: and S:)'
+          Stop-Process -Id $p2.Id -Force
+          Wait-Until { -not (Test-Path 'S:\') } 90 'the watchdog to unmount the second cloud'
+          if (-not (Test-Path 'R:\photos\photo1.jpg')) { throw 'Closing the second cloud affected the first' }
+          Write-Output 'Closing the second cloud by force unmounted only S:'
+          Save-Shot 'uploaded'
+
+          Get-Process rclone | Stop-Process -Force
+          Wait-Until { -not (Test-Path 'R:\') } 20 'the drive to go away after the crash'
+          Write-Output 'rclone killed; drive gone'
+          Wait-Until { Test-Path 'R:\photos\photo1.jpg' } 90 'the drive to come back by itself'
+          Write-Output 'Drive came back after the crash'
+          Start-Sleep -Seconds 3
+
+          $big = New-Object byte[] (16MB)
+          $rng.NextBytes($big)
+          $bigHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($big))
+          [IO.File]::WriteAllBytes('R:\big.bin', $big)
+          Invoke-UiButton $main 'Stop'
+          Wait-Until { Test-Dialog } 15 'the "still uploading" question'
+          Start-Sleep -Seconds 1
+          Save-Shot 'stop-while-uploading'
+          Answer-Dialog 6
+          Start-Sleep -Seconds 1
+          if (-not (Test-Path 'R:\')) { throw 'The drive stopped while a file was still uploading' }
+          Wait-Until { (Test-Path "$remote\big.bin") -and (Get-Item "$remote\big.bin").Length -eq 16MB } 90 'the big file to upload'
+          Wait-Until { -not (Test-Path 'R:\') } 60 'the drive to stop after the upload'
+          $h = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes("$remote\big.bin")))
+          if ($h -ne $bigHash) { throw 'big.bin arrived damaged' }
+          Write-Output 'Stop waited for the upload; big.bin arrived intact'
+          Start-Sleep -Seconds 2
+          if ($p.HasExited) { throw 'The app should keep running after Stop' }
+          Save-Shot 'stopped'
+
+          Invoke-UiButton $main 'Start'
+          Wait-Until { Test-Path 'R:\photos\photo1.jpg' } 90 'the drive to start again'
+          Start-Sleep -Seconds 3
+          $last = New-Object byte[] (16MB)
+          $rng.NextBytes($last)
+          $lastHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($last))
+          [IO.File]::WriteAllBytes('R:\last.bin', $last)
+          Start-Process (Join-Path $dir 'Mountwise.exe') -ArgumentList '--exit' -Wait
+          Start-Sleep -Seconds 2
+          if (Test-Dialog) { Save-Shot 'exit-question'; throw 'Exit asked a question instead of stopping safely' }
+          if (-not (Test-Path 'R:\')) { throw 'Exit unmounted the drive while a file was still uploading' }
+          if ($p.HasExited) { throw 'Mountwise exited while a file was still uploading' }
+          Save-Shot 'exit-waiting'
+          Wait-Until { $p.HasExited } 120 'Mountwise to exit after the upload'
+          if (Test-Path 'R:\') { throw 'The drive is still mounted after Exit' }
+          $h = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes("$remote\last.bin")))
+          if ($h -ne $lastHash) { throw 'last.bin arrived damaged' }
+          Write-Output 'Exit asked nothing, waited for the upload, unmounted the drive and closed'
+
+          $log = Get-Content -Raw (Join-Path $dir 'data\Mountwise.log')
+          Write-Output $log
+          foreach ($want in 'Mounting', 'Mounted', 'stopped unexpectedly', 'Restarting rclone automatically', 'Stopping', 'Stopped', 'Using Windows notifications with buttons', 'Shortcut Ctrl\+Alt\+M', 'Exit: stopping the drive safely', 'Exit: waiting for') {
+            if ($log -notmatch $want) { throw "The app log is missing '$want'" }
+          }
+          if ($log -match 'Windows notification failed') { throw 'A Windows notification could not be shown' }
+          if (-not (Test-Path 'HKCU:\Software\Classes\AppUserModelId\Mountwise.Mountwise')) { throw 'Mountwise is not registered for Windows notifications' }
+          if (-not (Test-Path (Join-Path $dir 'data\rclone.log'))) { throw 'rclone did not log inside the folder' }
+          if (-not (Test-Path (Join-Path $dir 'data\cache'))) { throw 'The cache is not inside the folder' }
+          Assert-NothingOutside $outsideBefore
+          Assert-NoCrash $dir
+
+      - name: End-to-end backup (photos sorted, folder as it is, verify, upload, resume)
+        shell: pwsh
+        run: |
+          . .github\workflows\helpers.ps1
+          $dir = Join-Path $env:RUNNER_TEMP 'e2e\Mountwise'
+          $exe = Join-Path $dir 'Mountwise.exe'
+          $remote = 'C:\e2e-remote'
+          $cfgFile = Join-Path $dir 'config.json'
+          $cfg = Get-Content -Raw $cfgFile | ConvertFrom-Json
+          $cfg | Add-Member -Force BackupUndated 'folders'
+          $cfg | Add-Member -Force OfflineFolders @('R:\photos')
+          $cfg | ConvertTo-Json | Set-Content $cfgFile
+
+          $gallery = Join-Path $env:RUNNER_TEMP 'gallery'
+          $expected = python tools\make_test_gallery.py $gallery
+          $before = Get-ChildItem -Recurse -File $gallery | ForEach-Object { "$($_.FullName)=$((Get-FileHash $_.FullName).Hash)" }
+
+          $p = Start-Process $exe -PassThru
+          $main = Wait-MainWindow $p
+          Wait-Until { Test-Path 'R:\' } 90 'the drive to appear'
+          New-Item -ItemType Directory -Force 'R:\guard' | Out-Null
+          foreach ($i in 1..120) { Set-Content "R:\guard\doc$i.txt" "original $i" }
+          $guardMade = Get-Date
+
+          $run = Start-Process $exe -ArgumentList '--backup', $gallery, 'R:\Backup' -Wait -PassThru
+          if ($run.ExitCode -ne 0) { throw "The backup reported problems (exit code $($run.ExitCode))" }
+          foreach ($line in $expected) {
+            $dest, $src = $line -split "`t"
+            $got = Join-Path 'R:\Backup' $dest
+            if (-not (Test-Path -LiteralPath $got)) { throw "Missing in the backup: $dest" }
+            if ((Get-FileHash -LiteralPath $got).Hash -ne (Get-FileHash -LiteralPath (Join-Path $gallery $src)).Hash) { throw "$dest differs from the original" }
+          }
+          $copied = Get-ChildItem -Recurse -File 'R:\Backup' | Where-Object { $_.FullName -notlike '*\.mountwise\*' }
+          if ($copied.Count -ne $expected.Count) { throw "Expected $($expected.Count) files in the backup, found $($copied.Count): $($copied.FullName -join ', ')" }
+          $log = Get-Content -Raw (Join-Path $dir 'data\Mountwise.log')
+          if ($log -notmatch "Backup finished: $($expected.Count) copied, 0 already there, 1 duplicates, 0 failed") { throw "Unexpected backup counts:`n$log" }
+          Write-Output "All $($expected.Count) pictures are in the right albums and intact; the renamed copy was kept, the duplicate (same name and content) and the text file were skipped"
+
+          Wait-Until { (Get-ChildItem -Recurse -File "$remote\Backup" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike '*\.mountwise\*' -and $_.Name -notlike '*.partial' }).Count -eq $expected.Count } 120 'the backup to upload'
+          Write-Output 'The backup arrived in the cloud folder'
+
+          $again = Start-Process $exe -ArgumentList '--backup', $gallery, 'R:\Backup' -Wait -PassThru
+          if ($again.ExitCode -ne 0) { throw "The second backup reported problems" }
+          $log = Get-Content -Raw (Join-Path $dir 'data\Mountwise.log')
+          if ($log -notmatch 'Backup finished: 0 copied') { throw "The second backup copied files again:`n$log" }
+          Write-Output 'A second backup copied nothing'
+
+          $scan = Join-Path $gallery 'Old Scans\scan001.jpg'
+          $hash = (Get-FileHash -LiteralPath $scan).Hash.ToLower()
+          @{ $hash = @{ local = '1998-08-20 17:45'; offset_secs = 0; name = 'scan001.jpg' } } | ConvertTo-Json | Set-Content -LiteralPath 'R:\Backup\.mountwise\dates.json'
+          $run = Start-Process $exe -ArgumentList '--backup', $gallery, 'R:\Backup' -Wait -PassThru
+          if ($run.ExitCode -ne 0) { throw "The backup with an entered date reported problems" }
+          $moved = 'R:\Backup\1998\1998-08 August\scan001.jpg'
+          if (-not (Test-Path -LiteralPath $moved)) { throw 'scan001.jpg was not moved to the folder for its entered date' }
+          if (Test-Path -LiteralPath 'R:\Backup\Undated\Old Scans\scan001.jpg') { throw 'scan001.jpg is still in Undated' }
+          if ((Get-FileHash -LiteralPath $moved).Hash -ne (Get-FileHash -LiteralPath $scan).Hash) { throw 'The moved scan001.jpg differs from the original' }
+          $t = (Get-Item -LiteralPath $moved).LastWriteTimeUtc
+          if ($t -ne [datetime]::new(1998, 8, 20, 17, 45, 0, [DateTimeKind]::Utc)) { throw "scan001.jpg has the wrong file time: $t" }
+          $log = Get-Content -Raw (Join-Path $dir 'data\Mountwise.log')
+          if ($log -notmatch '0 copied, \d+ already there, \d+ duplicates, 0 failed, 0 updated, 1 moved') { throw "The move wasn't logged:`n$log" }
+          Write-Output 'An entered date moved the undated scan to its folder and set its file time'
+
+          $after = Get-ChildItem -Recurse -File $gallery | ForEach-Object { "$($_.FullName)=$((Get-FileHash $_.FullName).Hash)" }
+          if (Compare-Object $before $after) { throw 'The gallery was changed' }
+          Write-Output 'The gallery is unchanged'
+
+          $docs = Join-Path $env:RUNNER_TEMP 'docs'
+          New-Item -ItemType Directory -Force (Join-Path $docs 'Taxes\2024'), (Join-Path $docs '.cache'), (Join-Path $docs 'Work') | Out-Null
+          Set-Content (Join-Path $docs 'notes.txt') 'first version'
+          Set-Content (Join-Path $docs 'Taxes\2024\return.pdf') 'pdf'
+          Set-Content (Join-Path $docs '.cache\junk.bin') 'junk'
+          Set-Content -LiteralPath (Join-Path $docs 'Work\~$draft.docx') 'lock'
+          Set-Content (Join-Path $docs 'Work\secret.txt') 'hidden'
+          (Get-Item (Join-Path $docs 'Work\secret.txt')).Attributes = 'Hidden'
+          $run = Start-Process $exe -ArgumentList '--backup', '--folder', $docs, 'R:\Files' -Wait -PassThru
+          if ($run.ExitCode -ne 0) { throw "The folder backup reported problems (exit code $($run.ExitCode))" }
+          $files = @(Get-ChildItem -Recurse -File -Force 'R:\Files' | Where-Object { $_.FullName -notlike '*\.mountwise\*' } | ForEach-Object { $_.FullName.Substring(9) } | Sort-Object)
+          $want = @('notes.txt', 'Taxes\2024\return.pdf')
+          if (Compare-Object $want $files) { throw "Unexpected files in the folder backup: $($files -join ', ')" }
+          foreach ($f in $want) {
+            if ((Get-FileHash -LiteralPath "R:\Files\$f").Hash -ne (Get-FileHash -LiteralPath (Join-Path $docs $f)).Hash) { throw "$f differs from the original" }
+          }
+          Write-Output 'The folder was copied as it is; hidden files and skip rules were respected'
+
+          Set-Content (Join-Path $docs 'notes.txt') 'second, longer version'
+          $run = Start-Process $exe -ArgumentList '--backup', '--folder', $docs, 'R:\Files' -Wait -PassThru
+          if ($run.ExitCode -ne 0) { throw "The second folder backup reported problems" }
+          $log = Get-Content -Raw (Join-Path $dir 'data\Mountwise.log')
+          if ($log -notmatch 'Backup finished: 0 copied, 1 already there, 0 duplicates, 0 failed, 1 updated') { throw "The changed file wasn't updated:`n$log" }
+          if ((Get-Content -Raw 'R:\Files\notes.txt').Trim() -ne 'second, longer version') { throw 'notes.txt was not updated' }
+          $old = @(Get-ChildItem -Recurse -File 'R:\Files\.mountwise\versions' -Filter 'notes.txt')
+          if ($old.Count -ne 1 -or (Get-Content -Raw $old[0].FullName).Trim() -ne 'first version') { throw 'The previous version of notes.txt was not kept' }
+          Write-Output 'A changed file was updated and its previous version kept'
+
+          Invoke-UiButton $main 'Home'
+          while (((Get-Date) - $guardMade).TotalSeconds -lt 75) { Start-Sleep -Seconds 1 }
+          foreach ($i in 1..120) { Add-Content "R:\guard\doc$i.txt" 'scrambled' }
+          Wait-Until { (Get-Content -Raw (Join-Path $dir 'data\Mountwise.log')) -match 'Mass change: \d+ existing files' } 30 'the mass-change guard to pause uploads'
+          Start-Sleep -Seconds 2
+          Save-Shot 'mass-change'
+          Invoke-UiButton $main 'Resume uploads'
+          Wait-Until { (Get-Content -Raw (Join-Path $dir 'data\Mountwise.log')) -match 'Uploads resumed after the mass-change warning' } 15 'uploads to resume'
+          Write-Output 'Many changed files paused uploads, and Resume uploads brought them back'
+
+          $cfg = Get-Content -Raw $cfgFile | ConvertFrom-Json
+          $cfg | Add-Member -Force BackupMode 'photos'
+          $cfg | Add-Member -Force BackupSource $gallery
+          $cfg | Add-Member -Force BackupDestination 'R:\Backup'
+          $cfg | ConvertTo-Json | Set-Content $cfgFile
+          Invoke-UiButton $main 'Backup'
+          Start-Sleep -Seconds 3
+          Invoke-UiButton $main 'Preview'
+          Start-Sleep -Seconds 10
+          Save-Shot 'backup-window'
+          Invoke-UiButton $main "Set dates$([char]0x2026)"
+          Start-Sleep -Seconds 4
+          Save-Shot 'dates-window'
+          Invoke-UiButton $main 'Backup'
+          Start-Sleep -Seconds 2
+          Invoke-UiButton $main 'History'
+          Start-Sleep -Seconds 2
+          Save-Shot 'history'
+          $history = @(Get-Content (Join-Path $dir 'data\backup-history.jsonl') | ConvertFrom-Json)
+          if ($history.Count -lt 3) { throw "Expected at least 3 backups in the history, found $($history.Count)" }
+          Write-Output "Backup history has $($history.Count) entries"
+
+          $hist = Join-Path $dir 'data\backup-history.jsonl'
+          (Get-Content $hist) -replace '"when":"[^"]+"', '"when":"2020-01-01 00:00:00"' | Set-Content $hist
+          $cfg = Get-Content -Raw $cfgFile | ConvertFrom-Json
+          $cfg | Add-Member -Force BackupAutoDays 1
+          $cfg | ConvertTo-Json | Set-Content $cfgFile
+          Wait-Until { (Get-Content -Raw (Join-Path $dir 'data\Mountwise.log')) -match 'Automatic photos backup finished' } 300 'the overdue backup to run by itself'
+          $after = @(Get-Content $hist | ConvertFrom-Json)
+          if ($after[-1].when -like '2020*' -or $after[-1].mode -ne 'photos') { throw "The automatic backup was not recorded: $($after[-1] | ConvertTo-Json)" }
+          Write-Output 'An overdue photo backup ran by itself and was recorded'
+          Invoke-UiButton $main 'Backup'
+          Start-Sleep -Seconds 2
+          Invoke-UiButton $main 'Check backup'
+          Wait-Until { Test-Dialog } 180 'the backup check to finish'
+          Start-Sleep -Seconds 1
+          Save-Shot 'backup-check'
+          Answer-Dialog 7
+          $log = Get-Content -Raw (Join-Path $dir 'data\Mountwise.log')
+          if ($log -notmatch 'Backup check of R:\\Backup: \d+ of \d+ files checked, 0 missing, 0 damaged') { throw "The backup check reported problems:`n$log" }
+          Write-Output 'Check backup read the backup back and found it intact'
+
+          $cfg = Get-Content -Raw $cfgFile | ConvertFrom-Json
+          $cfg | Add-Member -Force BackupFolderSource $docs
+          $cfg | Add-Member -Force BackupFolderDestination 'R:\Files'
+          $cfg | ConvertTo-Json | Set-Content $cfgFile
+          Invoke-UiButton $main 'Backup'
+          Start-Sleep -Seconds 2
+          Invoke-UiButton $main 'A folder, as it is'
+          Start-Sleep -Seconds 1
+          Invoke-UiButton $main 'Restore files'
+          Start-Sleep -Seconds 2
+          Invoke-UiToggle $main 'notes.txt'
+          Start-Sleep -Seconds 1
+          Save-Shot 'restore'
+          Invoke-UiButton $main 'Restore to the original place'
+          Wait-Until { Test-Dialog } 15 'the restore question'
+          Answer-Dialog 6
+          Wait-Until { (Get-Content -Raw (Join-Path $dir 'data\Mountwise.log')) -match 'Restore finished' } 60 'the restore to finish'
+          Wait-Until { Test-Dialog } 15 'the restore result'
+          Answer-Dialog 1
+          $log = Get-Content -Raw (Join-Path $dir 'data\Mountwise.log')
+          if ($log -notmatch 'Restore finished: 1 restored, 1 kept aside, 0 failed') { throw "Unexpected restore result:`n$log" }
+          if ((Get-Content -Raw (Join-Path $docs 'notes.txt')).Trim() -ne 'second, longer version') { throw 'notes.txt was not restored' }
+          if ((Get-Content -Raw (Join-Path $docs 'notes (before restore).txt')).Trim() -ne 'second, longer version') { throw 'The file that was there was not kept aside' }
+          Write-Output 'A file was restored to its original place and the file that was there was kept aside'
+
+          Wait-Until { (Get-Content -Raw (Join-Path $dir 'data\Mountwise.log')) -match '(?m)Offline folders: [1-9]\d* files \([^)]*\) read, 0 problem\(s\)\r?$' } 300 'the offline folder to be read'
+          $state = Get-Content -Raw (Join-Path $dir 'data\offline-folders.json') | ConvertFrom-Json
+          if ($state.folders[0].folder -ne 'R:\photos' -or $state.folders[0].files -lt 1) { throw "Unexpected offline folder state: $($state | ConvertTo-Json -Depth 4)" }
+          Invoke-UiButton $main 'Settings'
+          Start-Sleep -Seconds 2
+          Show-UiElement $main 'R:\photos'
+          Save-Shot 'offline-folders'
+          Write-Output 'A folder kept offline was read into the cache and listed in Settings'
+          Stop-Process -Id $p.Id -Force
+          Wait-Until { -not (Test-Path 'R:\') } 90 'the watchdog to unmount the drive after Mountwise was killed'
+          Wait-Until { (Get-Content -Raw (Join-Path $dir 'data\Mountwise.log')) -match 'Watchdog: the drive is unmounted' } 30 'the watchdog to log that the drive is unmounted'
+          Write-Output 'After Mountwise was killed, the watchdog unmounted the drive'
+          Assert-NoCrash $dir
+
+      - name: Setup test (install, start, uninstall)
+        shell: pwsh
+        run: |
+          . .github\workflows\helpers.ps1
+          $app = Join-Path $env:LOCALAPPDATA 'Programs\Mountwise'
+          $inst = Start-Process dist\Mountwise-Setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=startup' -Wait -PassThru
+          if ($inst.ExitCode -ne 0) { throw "The setup failed with $($inst.ExitCode)" }
+          foreach ($f in 'Mountwise.exe', 'rclone.exe', 'unins000.exe', 'licenses\Mountwise-LICENSE.txt') {
+            if (-not (Test-Path (Join-Path $app $f))) { throw "The setup did not install $f" }
+          }
+          if (-not @(Get-ChildItem (Join-Path $app 'setup') -Filter 'winfsp-*.msi')) { throw 'The setup did not include the WinFsp installer' }
+          $menu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Mountwise.lnk'
+          $startup = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup\Mountwise.lnk'
+          if (-not (Test-Path $menu)) { throw 'No Start menu shortcut' }
+          if (-not (Test-Path $startup)) { throw 'No sign-in shortcut' }
+          if (-not (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Mountwise_is1')) { throw 'Mountwise is not listed in Settings > Apps' }
+          Write-Output 'The setup installed Mountwise with its shortcuts'
+
+          function Get-Installed { @(Get-Process Mountwise -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$app\*" }) }
+          Get-Process Mountwise -ErrorAction SilentlyContinue | Select-Object Id, Path | Format-Table -AutoSize
+          $p = Start-Process (Join-Path $app 'Mountwise.exe') -PassThru
+          $main = Wait-MainWindow $p
+          $log = Join-Path $env:LOCALAPPDATA 'Mountwise\Mountwise.log'
+          Wait-Until { (Test-Path $log) -and ((Get-Content -Raw $log) -match 'Started Mountwise [\d.]+\r?\n') } 30 'the installed app to start'
+          if ((Get-Content -Raw $log) -match 'Started Mountwise [\d.]+ \(portable\)') { throw 'The installed app thinks it is portable' }
+          Start-Sleep -Seconds 3
+          Save-Shot 'installed'
+          Stop-Process -Id $p.Id -Force
+          Wait-Until { (Get-Installed).Count -eq 0 } 30 'Mountwise and its watchdog to exit'
+          Write-Output 'The installed app starts in installed mode, with its data in %LOCALAPPDATA%\Mountwise'
+
+          $rcloneTime = (Get-Item (Join-Path $app 'rclone.exe')).LastWriteTimeUtc
+          $up = Start-Process dist\Mountwise-Setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/restart=1' -PassThru
+          if (-not $up.WaitForExit(180000)) { throw 'The update did not finish in 3 minutes' }
+          if ($up.ExitCode -ne 0) { throw "The update failed with $($up.ExitCode)" }
+          Wait-Until { (Get-Installed).Count -gt 0 } 30 'the setup to start Mountwise again after the update'
+          if ((Get-Item (Join-Path $app 'rclone.exe')).LastWriteTimeUtc -ne $rcloneTime) { throw 'The update replaced rclone.exe' }
+          Start-Sleep -Seconds 3
+          Get-Installed | Stop-Process -Force
+          Wait-Until { (Get-Installed).Count -eq 0 } 30 'Mountwise to exit after the update test'
+          Write-Output 'Updating over the installed copy kept rclone.exe as it was and started Mountwise again'
+
+          $un = Start-Process (Join-Path $app 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          if ($un.ExitCode -ne 0) { throw "The uninstaller failed with $($un.ExitCode)" }
+          Wait-Until { -not (Test-Path (Join-Path $app 'Mountwise.exe')) } 30 'the uninstaller to remove the app'
+          if (Test-Path $menu) { throw 'The Start menu shortcut is still there' }
+          if (Test-Path $startup) { throw 'The sign-in shortcut is still there' }
+          if (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Mountwise_is1') { throw 'Mountwise is still listed in Settings > Apps' }
+          if (-not (Test-Path (Join-Path $env:LOCALAPPDATA 'Mountwise\config-backup.json'))) { throw 'The settings were not kept' }
+          Write-Output 'The uninstaller removed the app and its shortcuts and kept the settings'
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Mountwise-portable
+          path: |
+            dist/
+            !dist/Mountwise-Setup*.exe
+            !dist/Mountwise-arm64/
+
+      - uses: actions/upload-artifact@v6
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: Mountwise-portable-arm64
+          path: dist/Mountwise-arm64/
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v6
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: Mountwise-setup-arm64
+          path: dist/Mountwise-Setup-arm64.exe
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Mountwise-setup
+          path: dist/Mountwise-Setup.exe
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: screenshots
+          path: ${{ runner.temp }}/*.png
+          if-no-files-found: ignore
+
+      - name: Release
+        id: release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release != '' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.release || (startsWith(github.ref, 'refs/tags/v') && github.ref_name || '') }}
+        shell: pwsh
+        run: |
+          $cargo = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if (-not $env:TAG) {
+            $env:TAG = "v$cargo"
+            gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Output "$env:TAG is already released"
+              exit 0
+            }
+            Write-Output "Publishing $env:TAG automatically: every test passed"
+          }
+          if ($env:TAG -notmatch '^v\d+\.\d+\.\d+$') { throw "The version must look like v1.0.0 (got '$env:TAG')" }
+          if ($env:TAG.TrimStart('v') -ne $cargo) { throw "Cargo.toml says $cargo but the release is $env:TAG; set the version in Cargo.toml first" }
+          $zip = "Mountwise-portable-$env:TAG.zip"
+          Compress-Archive -Path dist\Mountwise -DestinationPath $zip
+          $setup = "Mountwise-Setup-$env:TAG.exe"
+          Copy-Item dist\Mountwise-Setup.exe $setup
+          if (-not (Test-Path dist\Mountwise-Setup-arm64.exe)) { throw 'The ARM64 build is missing' }
+          $zipArm = "Mountwise-portable-$env:TAG-arm64.zip"
+          Compress-Archive -Path dist\Mountwise-arm64 -DestinationPath $zipArm
+          $setupArm = "Mountwise-Setup-$env:TAG-arm64.exe"
+          Copy-Item dist\Mountwise-Setup-arm64.exe $setupArm
+          $files = @($zip, $setup, $zipArm, $setupArm)
+          $sums = 'SHA256SUMS.txt'
+          ($files | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $_" }) -join "`n" | Set-Content -NoNewline $sums
+          Get-Content $sums
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG @files $sums --clobber --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $env:TAG @files $sums --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "Mountwise $env:TAG" --generate-notes
+          }
+          $ver = $env:TAG.TrimStart('v')
+          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash
+          $hashArm = (Get-FileHash $setupArm -Algorithm SHA256).Hash
+          $out = "winget\manifests\f\fatih-gh\Mountwise\$ver"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Get-ChildItem packaging\winget -Filter *.yaml | ForEach-Object {
+            (Get-Content -Raw $_.FullName).Replace('{VERSION}', $ver).Replace('{SHA256}', $hash).Replace('{SHA256_ARM64}', $hashArm) | Set-Content -NoNewline (Join-Path $out $_.Name)
+          }
+          Get-ChildItem -Recurse winget | Select-Object FullName
+          "published=true" | Add-Content $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v6
+        if: steps.release.outputs.published == 'true'
+        with:
+          name: winget-manifests
+          path: winget/
+
+      - name: Submit to winget
+        if: steps.release.outputs.published == 'true'
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        shell: pwsh
+        run: |
+          if (-not $env:WINGET_TOKEN) {
+            Write-Output 'WINGET_TOKEN is not set, so the manifests were not submitted to winget'
+            exit 0
+          }
+          Invoke-WebRequest https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
+          $dir = Get-ChildItem -Directory winget\manifests\f\fatih-gh\Mountwise | Select-Object -First 1
+          .\wingetcreate.exe submit --token $env:WINGET_TOKEN --prtitle "New version: fatih-gh.Mountwise version $($dir.Name)" $dir.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'The winget submission failed' }

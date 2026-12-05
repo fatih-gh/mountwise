@@ -1,0 +1,5 @@
+# Windows scripts of the PowerShell version keep CRLF line endings
+*.cmd  text eol=crlf
+*.ps1  text eol=crlf
+*.ico  binary
+*.png  binary

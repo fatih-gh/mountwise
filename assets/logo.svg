@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Mountwise</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3B82F6"/>
+      <stop offset="1" stop-color="#1E40AF"/>
+    </linearGradient>
+  </defs>
+  <rect x="10.24" y="10.24" width="235.52" height="235.52" rx="56.32" fill="url(#bg)"/>
+  <rect x="33.28" y="112.84" width="158.72" height="46.25" rx="23.13" fill="#FFFFFF"/>
+  <ellipse cx="65.02" cy="114.58" rx="31.74" ry="31.74" fill="#FFFFFF"/>
+  <ellipse cx="106.29" cy="107.13" rx="42.85" ry="42.85" fill="#FFFFFF"/>
+  <ellipse cx="152.32" cy="120.24" rx="30.16" ry="30.16" fill="#FFFFFF"/>
+  <rect x="65.02" y="130.07" width="71.42" height="19.20" rx="9.60" fill="#1E40AF"/>
+  <ellipse cx="126.85" cy="139.67" rx="6.14" ry="6.14" fill="#34D399"/>
+  <ellipse cx="193.28" cy="193.28" rx="48.64" ry="48.64" fill="#1E3A8A"/>
+  <ellipse cx="193.28" cy="193.28" rx="42.24" ry="42.24" fill="#0D9488"/>
+  <rect x="176.91" y="192.93" width="32.74" height="24.88" rx="4.71" fill="#FFFFFF"/>
+  <path d="M186.13 187.85 A7.15 9.18 0 0 1 200.43 187.85" fill="none" stroke="#FFFFFF" stroke-width="6.00"/>
+  <line x1="185.51" y1="187.85" x2="185.51" y2="192.93" stroke="#FFFFFF" stroke-width="6.00"/>
+  <line x1="200.05" y1="187.85" x2="200.05" y2="192.93" stroke="#FFFFFF" stroke-width="6.00"/>
+</svg>
